@@ -50,3 +50,8 @@ Needs Go 1.27, gofumpt, golangci-lint, govulncheck and deadcode.
 ## License
 
 See [LICENSE](LICENSE).
+
+## Disclaimer
+
+TypeType-Live is not affiliated with, funded, authorized, or endorsed by Twitch, Twitch Interactive, Inc.,
+or their affiliates. Twitch is a trademark of Twitch Interactive, Inc.
