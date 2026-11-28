@@ -3,6 +3,7 @@ package twitch
 import (
 	"context"
 	"fmt"
+	"log/slog"
 )
 
 const (
@@ -11,8 +12,11 @@ const (
 )
 
 const querySelfFollowing = `query SelfFollowing($login: String) {
-  user(login: $login, lookupType: ALL) { id self {
-    follower { followedAt }
+  user(login: $login, lookupType: ALL) { id self { follower { followedAt } } }
+}`
+
+const querySelfSubscription = `query SelfSubscription($login: String) {
+  user(login: $login, lookupType: ALL) { self {
     subscriptionBenefit { tier purchasedWithPrime }
     cumulative: subscriptionTenure(tenureMethod: CUMULATIVE) { months }
     streak: subscriptionTenure(tenureMethod: STREAK) { months }
@@ -38,7 +42,11 @@ type tenure struct {
 	Months int `json:"months"`
 }
 
+// Following asks for the follow and the subscription apart: when one subscription field fails, Twitch nulls the whole
+// self object, and that must not read as "not following". A follow state Twitch did not give is an error.
 func (c *Client) Following(ctx context.Context, userToken, login string) (FollowState, error) {
+	subscription := make(chan *Subscription, 1)
+	go func() { subscription <- c.subscription(ctx, userToken, login) }()
 	var data struct {
 		User *struct {
 			ID   string `json:"id"`
@@ -46,6 +54,34 @@ func (c *Client) Following(ctx context.Context, userToken, login string) (Follow
 				Follower *struct {
 					FollowedAt string `json:"followedAt"`
 				} `json:"follower"`
+			} `json:"self"`
+		} `json:"user"`
+	}
+	req := gqlRequest{Query: querySelfFollowing, Variables: map[string]any{"login": login}}
+	partial, err := c.gqlPartial(ctx, userToken, nil, req, &data)
+	if err != nil {
+		return FollowState{}, err
+	}
+	if partial != nil && (data.User == nil || data.User.Self == nil) {
+		return FollowState{}, partial
+	}
+	if data.User == nil {
+		return FollowState{}, ErrNotFound
+	}
+	state := FollowState{ChannelID: data.User.ID}
+	if self := data.User.Self; self != nil && self.Follower != nil && self.Follower.FollowedAt != "" {
+		state.Following = true
+		state.FollowedAt = self.Follower.FollowedAt
+	}
+	state.Subscription = <-subscription
+	return state, nil
+}
+
+// subscription is best effort: without it the sub button shows the plain offer, which is better than no follow state.
+func (c *Client) subscription(ctx context.Context, userToken, login string) *Subscription {
+	var data struct {
+		User *struct {
+			Self *struct {
 				Benefit *struct {
 					Tier  string `json:"tier"`
 					Prime bool   `json:"purchasedWithPrime"`
@@ -55,32 +91,27 @@ func (c *Client) Following(ctx context.Context, userToken, login string) (Follow
 			} `json:"self"`
 		} `json:"user"`
 	}
-	req := gqlRequest{Query: querySelfFollowing, Variables: map[string]any{"login": login}}
-	if err := c.gql(ctx, userToken, nil, req, &data); err != nil {
-		return FollowState{}, err
+	req := gqlRequest{Query: querySelfSubscription, Variables: map[string]any{"login": login}}
+	partial, err := c.gqlPartial(ctx, userToken, nil, req, &data)
+	if err != nil {
+		slog.Warn("twitch subscription lookup failed", "login", login, "error", err)
+		return nil
 	}
-	if data.User == nil {
-		return FollowState{}, ErrNotFound
+	if partial != nil {
+		slog.Warn("twitch subscription lookup failed", "login", login, "error", partial)
 	}
-	state := FollowState{ChannelID: data.User.ID}
+	if data.User == nil || data.User.Self == nil || data.User.Self.Benefit == nil {
+		return nil
+	}
 	self := data.User.Self
-	if self == nil {
-		return state, nil
+	sub := &Subscription{Tier: self.Benefit.Tier, Prime: self.Benefit.Prime}
+	if self.Cumulative != nil {
+		sub.Months = self.Cumulative.Months
 	}
-	if self.Follower != nil && self.Follower.FollowedAt != "" {
-		state.Following = true
-		state.FollowedAt = self.Follower.FollowedAt
+	if self.Streak != nil {
+		sub.Streak = self.Streak.Months
 	}
-	if self.Benefit != nil {
-		state.Subscription = &Subscription{Tier: self.Benefit.Tier, Prime: self.Benefit.Prime}
-		if self.Cumulative != nil {
-			state.Subscription.Months = self.Cumulative.Months
-		}
-		if self.Streak != nil {
-			state.Subscription.Streak = self.Streak.Months
-		}
-	}
-	return state, nil
+	return sub
 }
 
 func (c *Client) Follow(ctx context.Context, userToken, channelID string) error {

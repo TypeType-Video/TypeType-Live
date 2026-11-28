@@ -87,13 +87,20 @@ type gqlResponse struct {
 }
 
 func (c *Client) gql(ctx context.Context, userToken string, headers map[string]string, req gqlRequest, out any) error {
+	_, err := c.gqlPartial(ctx, userToken, headers, req, out)
+	return err
+}
+
+// gqlPartial also returns the error Twitch sent next to data. A failing field nulls its nearest nullable parent, so
+// without it a field that failed reads the same as a field that is empty.
+func (c *Client) gqlPartial(ctx context.Context, userToken string, headers map[string]string, req gqlRequest, out any) (*GQLError, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.GQLURL, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Client-Id", c.ClientID)
@@ -106,41 +113,43 @@ func (c *Client) gql(ctx context.Context, userToken string, headers map[string]s
 	}
 	resp, err := c.HTTP.Do(httpReq)
 	if err != nil {
-		return fmt.Errorf("twitch: graphql request: %w", err)
+		return nil, fmt.Errorf("twitch: graphql request: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return fmt.Errorf("twitch: graphql read: %w", err)
+		return nil, fmt.Errorf("twitch: graphql read: %w", err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized {
-		return ErrBadToken
+		return nil, ErrBadToken
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("twitch: graphql status %d", resp.StatusCode)
+		return nil, fmt.Errorf("twitch: graphql status %d", resp.StatusCode)
 	}
 	return decodeGQL(raw, out)
 }
 
-func decodeGQL(raw []byte, out any) error {
+func decodeGQL(raw []byte, out any) (*GQLError, error) {
 	var decoded gqlResponse
 	if err := json.Unmarshal(raw, &decoded); err != nil {
-		return fmt.Errorf("twitch: graphql decode: %w", err)
+		return nil, fmt.Errorf("twitch: graphql decode: %w", err)
 	}
+	var partial *GQLError
 	if len(decoded.Errors) > 0 {
 		msg := decoded.Errors[0].Message
 		if strings.Contains(strings.ToLower(msg), "integrity") {
-			return ErrIntegrity
+			return nil, ErrIntegrity
 		}
 		if len(decoded.Data) == 0 || string(decoded.Data) == "null" {
-			return &GQLError{Message: msg}
+			return nil, &GQLError{Message: msg}
 		}
+		partial = &GQLError{Message: msg}
 	}
 	if out == nil {
-		return nil
+		return partial, nil
 	}
 	if err := json.Unmarshal(decoded.Data, out); err != nil {
-		return fmt.Errorf("twitch: graphql data: %w", err)
+		return nil, fmt.Errorf("twitch: graphql data: %w", err)
 	}
-	return nil
+	return partial, nil
 }

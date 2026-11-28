@@ -2,8 +2,11 @@ package twitch
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
 )
 
@@ -31,5 +34,42 @@ func TestFollowingWithoutSubscription(t *testing.T) {
 	state, err := c.Following(context.Background(), "user-token", "somechannel")
 	if err != nil || state.Following || state.Subscription != nil {
 		t.Fatalf("state %+v err %v", state, err)
+	}
+}
+
+func followAndSubscription(t *testing.T, follow, subscription string) *Client {
+	t.Helper()
+	return fakeClient(t, func(w http.ResponseWriter, r *http.Request) {
+		var body gqlRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if strings.Contains(body.Query, "query SelfSubscription(") {
+			io.WriteString(w, subscription)
+			return
+		}
+		if strings.Contains(body.Query, "subscription") {
+			t.Errorf("follow query asks for subscription fields: %s", body.Query)
+		}
+		io.WriteString(w, follow)
+	})
+}
+
+func TestFollowingSurvivesAFailingSubscriptionField(t *testing.T) {
+	c := followAndSubscription(t,
+		`{"data":{"user":{"id":"42","self":{"follower":{"followedAt":"2025-01-02T03:04:05Z"}}}}}`,
+		`{"errors":[{"message":"service timeout","path":["user","self","streak"]}],"data":{"user":{"self":null}}}`)
+	state, err := c.Following(context.Background(), "user-token", "somechannel")
+	if err != nil || !state.Following || state.Subscription != nil {
+		t.Fatalf("state %+v err %v", state, err)
+	}
+}
+
+func TestFollowingFailsWhenTwitchHidesTheFollowState(t *testing.T) {
+	c := followAndSubscription(t,
+		`{"errors":[{"message":"service error","path":["user","self","follower"]}],"data":{"user":{"id":"42","self":null}}}`,
+		`{"data":{"user":{"self":null}}}`)
+	_, err := c.Following(context.Background(), "user-token", "somechannel")
+	var gqlErr *GQLError
+	if !errors.As(err, &gqlErr) || gqlErr.Message != "service error" {
+		t.Fatalf("err %v", err)
 	}
 }
