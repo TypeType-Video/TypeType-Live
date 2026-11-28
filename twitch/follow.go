@@ -94,7 +94,9 @@ func (c *Client) subscription(ctx context.Context, userToken, login string) *Sub
 	req := gqlRequest{Query: querySelfSubscription, Variables: map[string]any{"login": login}}
 	partial, err := c.gqlPartial(ctx, userToken, nil, req, &data)
 	if err != nil {
-		slog.Warn("twitch subscription lookup failed", "login", login, "error", err)
+		if ctx.Err() == nil {
+			slog.Warn("twitch subscription lookup failed", "login", login, "error", err)
+		}
 		return nil
 	}
 	if partial != nil {
