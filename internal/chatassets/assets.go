@@ -2,6 +2,7 @@ package chatassets
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"time"
@@ -35,9 +36,13 @@ type Emotes interface {
 }
 
 type entry struct {
-	assets  Assets
-	expires time.Time
+	assets   Assets
+	complete bool
+	expires  time.Time
 }
+
+// loader answers the assets, and whether every source did.
+type loader func(context.Context) (assets Assets, complete bool, err error)
 
 type Service struct {
 	twitch     Twitch
@@ -46,13 +51,19 @@ type Service struct {
 	GlobalTTL  time.Duration
 	ChannelTTL time.Duration
 	RetryTTL   time.Duration
+	// StaleFor is how long expired assets are still served while new ones load: they hardly change, and a chat
+	// without its emotes for two seconds is worse than one with those of an hour ago.
+	StaleFor time.Duration
 
 	mu      sync.Mutex
 	entries map[string]entry
 	group   cache.Group[Assets]
 }
 
-const globalKey = "\x00global"
+const (
+	globalKey  = "\x00global"
+	maxEntries = 64
+)
 
 func New(tw Twitch, em Emotes) *Service {
 	return &Service{
@@ -62,66 +73,101 @@ func New(tw Twitch, em Emotes) *Service {
 		GlobalTTL:  time.Hour,
 		ChannelTTL: 10 * time.Minute,
 		RetryTTL:   time.Minute,
+		StaleFor:   6 * time.Hour,
 		entries:    make(map[string]entry),
 	}
 }
 
 func (s *Service) Global(ctx context.Context) (Assets, error) {
-	return s.cached(ctx, globalKey, func(ctx context.Context) (Assets, time.Duration, error) {
-		badges, badgeErr := s.twitch.GlobalBadges(ctx)
-		list, emoteErr := s.emotes.Global(ctx)
-		return build("", badges, list), s.ttl(s.GlobalTTL, badgeErr, emoteErr), nil
+	return s.cached(ctx, globalKey, s.GlobalTTL, func(ctx context.Context) (Assets, bool, error) {
+		badges, list, complete := both(ctx, s.twitch.GlobalBadges, s.emotes.Global)
+		return build("", badges, list), complete, nil
 	})
 }
 
 func (s *Service) Channel(ctx context.Context, login string) (Assets, error) {
-	return s.cached(ctx, login, func(ctx context.Context) (Assets, time.Duration, error) {
-		ch, err := s.twitch.Channel(ctx, login)
-		if err != nil {
-			return Assets{}, 0, err
-		}
-		badges, badgeErr := s.twitch.ChannelBadges(ctx, login)
-		list, emoteErr := s.emotes.Channel(ctx, ch.ID)
-		return build(ch.ID, badges, list), s.ttl(s.ChannelTTL, badgeErr, emoteErr), nil
+	return s.cached(ctx, login, s.ChannelTTL, func(ctx context.Context) (Assets, bool, error) {
+		var ch twitch.Channel
+		var err error
+		badges, list, complete := both(ctx,
+			func(ctx context.Context) ([]twitch.Badge, error) { return s.twitch.ChannelBadges(ctx, login) },
+			func(ctx context.Context) ([]emotes.Emote, error) {
+				if ch, err = s.twitch.Channel(ctx, login); err != nil {
+					return nil, err
+				}
+				return s.emotes.Channel(ctx, ch.ID)
+			})
+		return build(ch.ID, badges, list), complete, err
 	})
 }
 
-func (s *Service) ttl(normal time.Duration, errs ...error) time.Duration {
-	for _, err := range errs {
-		if err != nil {
-			slog.Debug("chat assets partial", "error", err)
-			return s.RetryTTL
-		}
+// both asks for the badges and the emotes at the same time.
+func both(ctx context.Context, badges func(context.Context) ([]twitch.Badge, error), list func(context.Context) ([]emotes.Emote, error)) ([]twitch.Badge, []emotes.Emote, bool) {
+	var b []twitch.Badge
+	var badgeErr error
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		b, badgeErr = badges(ctx)
+	}()
+	e, emoteErr := list(ctx)
+	<-done
+	err := errors.Join(badgeErr, emoteErr)
+	if err != nil {
+		slog.Debug("chat assets partial", "error", err)
 	}
-	return normal
+	return b, e, err == nil
 }
 
-func (s *Service) cached(ctx context.Context, key string, load func(context.Context) (Assets, time.Duration, error)) (Assets, error) {
+func (s *Service) cached(ctx context.Context, key string, ttl time.Duration, load loader) (Assets, error) {
 	s.mu.Lock()
-	if e, ok := s.entries[key]; ok && s.Now().Before(e.expires) {
-		s.mu.Unlock()
+	e, ok := s.entries[key]
+	s.mu.Unlock()
+	now := s.Now()
+	if ok && now.Before(e.expires) {
 		return e.assets, nil
 	}
-	s.mu.Unlock()
+	if ok && now.Before(e.expires.Add(s.StaleFor)) {
+		go func() { _, _ = s.refresh(context.WithoutCancel(ctx), key, ttl, load) }()
+		return e.assets, nil
+	}
+	return s.refresh(ctx, key, ttl, load)
+}
+
+// refresh loads the assets once for every caller. When a source is down, the last complete ones stay.
+func (s *Service) refresh(ctx context.Context, key string, ttl time.Duration, load loader) (Assets, error) {
 	return s.group.Do(ctx, key, func(ctx context.Context) (Assets, error) {
-		assets, ttl, err := load(ctx)
+		assets, complete, err := load(ctx)
 		if err != nil {
 			return Assets{}, err
 		}
 		s.mu.Lock()
+		defer s.mu.Unlock()
+		if !complete {
+			ttl = s.RetryTTL
+			if last, ok := s.entries[key]; ok && last.complete && s.Now().Before(last.expires.Add(s.StaleFor)) {
+				assets, complete = last.assets, true
+			}
+		}
 		s.prune()
-		s.entries[key] = entry{assets: assets, expires: s.Now().Add(ttl)}
-		s.mu.Unlock()
+		s.entries[key] = entry{assets: assets, complete: complete, expires: s.Now().Add(ttl)}
 		return assets, nil
 	})
 }
 
+// prune forgets what is too old to serve and, past maxEntries, what expired first.
 func (s *Service) prune() {
 	now := s.Now()
+	var first string
 	for key, e := range s.entries {
-		if now.After(e.expires) {
+		if now.After(e.expires.Add(s.StaleFor)) {
 			delete(s.entries, key)
+		} else if key != globalKey && (first == "" || e.expires.Before(s.entries[first].expires)) {
+			first = key
 		}
+	}
+	if len(s.entries) >= maxEntries {
+		delete(s.entries, first)
 	}
 }
 
