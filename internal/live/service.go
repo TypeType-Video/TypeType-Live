@@ -28,6 +28,7 @@ const (
 	maxPlaylistBytes = 2 << 20
 	maxSegmentBytes  = 24 << 20
 	liveSegmentCache = 12 * time.Second
+	segmentTimeout   = 30 * time.Second
 )
 
 var (
@@ -60,9 +61,8 @@ type Service struct {
 	metrics       *Metrics
 	now           func() time.Time
 
-	segments      *cache.LRU
+	segments      *cache.Shared
 	playlists     *cache.LRU
-	segmentGroup  cache.Group[[]byte]
 	playlistGroup cache.Group[[]byte]
 	masterGroup   cache.Group[*masterState]
 	segmentMemory *segmentMemory
@@ -85,7 +85,9 @@ func New(cfg Config) *Service {
 		backupPlayers: cfg.BackupPlayers,
 		metrics:       metrics,
 		now:           time.Now,
-		segments:      cache.NewLRU(cfg.SegmentBytes),
+		segments: cache.NewShared(cache.SharedConfig{
+			MaxBytes: cfg.SegmentBytes, MaxBody: maxSegmentBytes, Keep: liveSegmentCache, Timeout: segmentTimeout,
+		}),
 		playlists:     cache.NewLRU(8 << 20),
 		masters:       make(map[string]*masterState),
 		segmentMemory: newSegmentMemory(),

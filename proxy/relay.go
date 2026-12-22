@@ -86,6 +86,19 @@ func (r *Relay) Fetch(ctx context.Context, upstream string, maxBytes int64) ([]b
 	return body, nil
 }
 
+// Open returns the body of upstream and its length, zero or less when unknown.
+func (r *Relay) Open(ctx context.Context, upstream string) (io.ReadCloser, int64, error) {
+	resp, err := r.get(ctx, upstream, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, 0, &StatusError{Status: resp.StatusCode}
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
 func (r *Relay) Exists(ctx context.Context, upstream string) bool {
 	resp, err := r.get(ctx, upstream, http.Header{"Range": {"bytes=0-0"}})
 	if err != nil {

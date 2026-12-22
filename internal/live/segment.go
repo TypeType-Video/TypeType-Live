@@ -2,10 +2,18 @@ package live
 
 import (
 	"context"
+	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
+	"time"
+
+	"github.com/TypeType-Video/TypeType-Live/cache"
 )
+
+// How long a viewer may take to accept a piece of a segment before giving back the memory it holds.
+const sendTimeout = 30 * time.Second
 
 func (s *Service) ServeSegment(w http.ResponseWriter, r *http.Request, values url.Values) error {
 	upstream, err := s.sealer.Open(values.Get("x"))
@@ -16,29 +24,55 @@ func (s *Service) ServeSegment(w http.ResponseWriter, r *http.Request, values ur
 		s.metrics.SegmentServed.Add(1)
 		return s.relay.Stream(w, r, upstream)
 	}
-	data, ok := s.segments.Get(upstream)
-	if !ok {
-		data, err = s.segmentGroup.Do(r.Context(), upstream, func(ctx context.Context) ([]byte, error) {
-			s.metrics.SegmentFetches.Add(1)
-			body, err := s.relay.Fetch(ctx, upstream, maxSegmentBytes)
-			if err != nil {
-				s.metrics.UpstreamErrors.Add(1)
-				return nil, err
-			}
-			s.segments.Set(upstream, body, liveSegmentCache)
-			return body, nil
-		})
+	segment := s.segments.Open(r.Context(), upstream, func(ctx context.Context) (cache.Source, error) {
+		s.metrics.SegmentFetches.Add(1)
+		body, length, err := s.relay.Open(ctx, upstream)
 		if err != nil {
-			return err
+			s.metrics.UpstreamErrors.Add(1)
 		}
+		return cache.Source{Body: body, Length: length}, err
+	})
+	defer segment.Close()
+	first, err := segment.Next(r.Context(), 0)
+	if errors.Is(err, cache.ErrNoRoom) {
+		s.metrics.SegmentServed.Add(1)
+		return s.relay.Stream(w, r, upstream)
+	}
+	if err != nil {
+		return err
 	}
 	s.metrics.SegmentServed.Add(1)
-	s.metrics.SegmentBytes.Add(uint64(len(data)))
-	w.Header().Set("Content-Type", segmentType(data))
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("Content-Type", segmentType(first))
+	if length, known := segment.Length(); known {
+		w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	}
 	w.Header().Set("Cache-Control", "private, max-age=30")
-	_, err = w.Write(data)
-	return err
+	s.sendSegment(w, r, segment, first)
+	return nil
+}
+
+// sendSegment hands a segment out as it comes in: Twitch writes the newest ones while they are being filmed.
+func (s *Service) sendSegment(w http.ResponseWriter, r *http.Request, segment *cache.Stream, data []byte) {
+	out := http.NewResponseController(w)
+	defer func() { _ = out.SetWriteDeadline(time.Time{}) }()
+	sent := int64(0)
+	for {
+		_ = out.SetWriteDeadline(time.Now().Add(sendTimeout))
+		if _, err := w.Write(data); err != nil {
+			return
+		}
+		_ = out.Flush()
+		s.metrics.SegmentBytes.Add(uint64(len(data)))
+		sent += int64(len(data))
+		var err error
+		data, err = segment.Next(r.Context(), sent)
+		if errors.Is(err, io.EOF) {
+			return
+		}
+		if err != nil {
+			panic(http.ErrAbortHandler)
+		}
+	}
 }
 
 func segmentType(data []byte) string {
