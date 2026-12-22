@@ -15,8 +15,8 @@ import (
 // How long a viewer may take to accept a piece of a segment before giving back the memory it holds.
 const sendTimeout = 30 * time.Second
 
-func (s *Service) ServeSegment(w http.ResponseWriter, r *http.Request, values url.Values) error {
-	upstream, err := s.sealer.Open(values.Get("x"))
+func (s *Service) ServeSegment(w http.ResponseWriter, r *http.Request, values url.Values, name string) error {
+	upstream, err := s.openSegment(values, name)
 	if err != nil {
 		return err
 	}
