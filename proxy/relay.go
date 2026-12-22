@@ -124,8 +124,11 @@ func (r *Relay) Stream(w http.ResponseWriter, req *http.Request, upstream string
 	w.WriteHeader(resp.StatusCode)
 	buf := r.pool.Get().(*[]byte)
 	defer r.pool.Put(buf)
-	_, err = io.CopyBuffer(writerOnly{w}, resp.Body, *buf)
-	return err
+	if _, err = io.CopyBuffer(writerOnly{w}, resp.Body, *buf); err != nil {
+		// The answer has begun: only a cut connection tells the reader that its end is missing.
+		panic(http.ErrAbortHandler)
+	}
+	return nil
 }
 
 func (r *Relay) get(ctx context.Context, upstream string, headers http.Header) (*http.Response, error) {
