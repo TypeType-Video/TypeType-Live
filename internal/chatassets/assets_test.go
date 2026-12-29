@@ -3,6 +3,7 @@ package chatassets
 import (
 	"context"
 	"errors"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,7 +12,10 @@ import (
 	"github.com/TypeType-Video/TypeType-Live/twitch"
 )
 
-type fakeTwitch struct{ badgeCalls atomic.Int64 }
+type fakeTwitch struct {
+	badgeCalls atomic.Int64
+	hold       chan struct{}
+}
 
 func (f *fakeTwitch) Channel(_ context.Context, login string) (twitch.Channel, error) {
 	if login == "missing" {
@@ -25,6 +29,9 @@ func (f *fakeTwitch) GlobalBadges(context.Context) ([]twitch.Badge, error) {
 }
 
 func (f *fakeTwitch) ChannelBadges(context.Context, string) ([]twitch.Badge, error) {
+	if f.hold != nil {
+		<-f.hold
+	}
 	f.badgeCalls.Add(1)
 	return []twitch.Badge{{SetID: "subscriber", Version: "3", Title: "3-Month Subscriber", URL: "https://static-cdn.jtvnw.net/s"}}, nil
 }
@@ -75,8 +82,69 @@ func TestPartialFailureRetriesSooner(t *testing.T) {
 	if _, err := s.Channel(context.Background(), "chan"); err != nil {
 		t.Fatal(err)
 	}
-	if tw.badgeCalls.Load() != 2 {
-		t.Fatalf("expected a retry after the short TTL, got %d calls", tw.badgeCalls.Load())
+	waitForCalls(t, tw, 2)
+}
+
+func waitForCalls(t *testing.T, tw *fakeTwitch, want int64) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); tw.badgeCalls.Load() != want; time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("badge calls %d, want %d", tw.badgeCalls.Load(), want)
+		}
+	}
+}
+
+func TestExpiredAssetsAreServedWhileNewOnesLoad(t *testing.T) {
+	tw, em := &fakeTwitch{}, &fakeEmotes{}
+	s := New(tw, em)
+	var now atomic.Int64
+	s.Now = func() time.Time { return time.Unix(now.Load(), 0) }
+	full, err := s.Channel(context.Background(), "chan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	em.fail = true
+	now.Add(int64(time.Hour / time.Second))
+	held := make(chan struct{})
+	tw.hold = held
+	if got, err := s.Channel(context.Background(), "chan"); err != nil || len(got.Emotes) != len(full.Emotes) {
+		t.Fatalf("expired assets were not served at once: %+v, %v", got, err)
+	}
+	close(held)
+	waitForCalls(t, tw, 2)
+	for deadline := time.Now().Add(2 * time.Second); !s.fresh("chan"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the assets were not refreshed")
+		}
+	}
+	now.Add(int64(s.RetryTTL/time.Second) / 2)
+	if got, _ := s.Channel(context.Background(), "chan"); len(got.Emotes) != len(full.Emotes) {
+		t.Fatalf("a source that is down took its emotes away: %+v", got)
+	}
+	now.Add(int64(24 * time.Hour / time.Second))
+	if got, _ := s.Channel(context.Background(), "chan"); len(got.Emotes) != 1 {
+		t.Fatalf("assets of the day before were served: %+v", got)
+	}
+}
+
+func (s *Service) fresh(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Now().Before(s.entries[key].expires)
+}
+
+func TestOnlySoManyChannelsAreKept(t *testing.T) {
+	s := New(&fakeTwitch{}, fakeEmotes{})
+	if _, err := s.Global(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * maxEntries {
+		if _, err := s.Channel(context.Background(), "chan"+strconv.Itoa(i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := s.entries[globalKey]; !ok || len(s.entries) > maxEntries {
+		t.Fatalf("%d entries kept, global kept %v", len(s.entries), ok)
 	}
 }
 

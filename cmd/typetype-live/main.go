@@ -87,9 +87,11 @@ func newHandler(cfg config.Config) (http.Handler, error) {
 		Metrics:       liveMetrics,
 	})
 	hub := chat.NewHub(cfg.ChatURL)
+	assets := chatassets.New(tw, emotes.New(httpClient))
+	go func() { _, _ = assets.Global(context.Background()) }()
 	return api.New(api.Options{
 		Twitch:     tw,
-		Assets:     chatassets.New(tw, emotes.New(httpClient)),
+		Assets:     assets,
 		Live:       service,
 		Chat:       hub,
 		Secret:     cfg.Secret,

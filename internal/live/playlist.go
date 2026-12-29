@@ -62,33 +62,27 @@ func (s *Service) renderVariant(ctx context.Context, kind, id, key, q string, pr
 	if kind == KindLive && prefetch {
 		media = media.WithPrefetchSegments()
 	}
-	ttl, cacheable := vodSegmentTTL, ""
-	if kind == KindLive {
-		ttl, cacheable = liveSegmentTTL, "1"
-	}
-	// An ended playlist is read once, so only the ones a player refreshes go through the segment memory.
-	now, fresh := s.now(), func() time.Time { return s.signer.Expiry(ttl) }
 	if !media.Ended {
-		segments := make([]hls.Segment, len(media.Segments))
-		for i, segment := range media.Segments {
-			_, segment.Duration = s.segmentMemory.remember(cacheable+segment.URI, segment.Duration, ttl, now, fresh)
-			segments[i] = segment
-		}
-		media.Segments = segments
+		media.Segments = s.steadyDurations(kind, media.Segments)
 	}
 	var buf bytes.Buffer
-	media.Write(&buf, func(segment string) string {
-		link := url.Values{"x": {s.sealer.Seal(segment)}}
-		if cacheable != "" {
-			link.Set("m", cacheable)
-		}
-		if media.Ended {
-			return "segment.ts?" + s.signer.Sign(link, ttl).Encode()
-		}
-		expires, _ := s.segmentMemory.remember(cacheable+segment, 0, ttl, now, fresh)
-		return "segment.ts?" + s.signer.SignUntil(link, expires).Encode()
-	})
+	media.Write(&buf, s.segmentLinks(kind, media.Ended))
 	return buf.Bytes(), media.Ended, nil
+}
+
+// An ended playlist is read once, so only the ones a player refreshes go through the segment memory.
+func (s *Service) steadyDurations(kind string, listed []hls.Segment) []hls.Segment {
+	ttl, prefix := vodSegmentTTL, ""
+	if kind == KindLive {
+		ttl, prefix = liveSegmentTTL, "1"
+	}
+	now, fresh := s.now(), func() time.Time { return s.signer.Expiry(ttl) }
+	segments := make([]hls.Segment, len(listed))
+	for i, segment := range listed {
+		_, segment.Duration = s.segmentMemory.remember(prefix+segment.URI, segment.Duration, ttl, now, fresh)
+		segments[i] = segment
+	}
+	return segments
 }
 
 func (s *Service) fetchVariant(ctx context.Context, kind, id, key, q string, player twitch.Player) (hls.Media, hls.Variant, error) {
